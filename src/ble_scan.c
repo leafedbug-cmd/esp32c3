@@ -1,0 +1,186 @@
+#include "ble_scan.h"
+#include "uart_comm.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_gap.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include <string.h>
+#include <stdio.h>
+
+static const char *TAG = "ble_scan";
+
+static volatile uint32_t s_count = 0;
+
+// ---- Simple MAC dedup (3-second TTL, 256-bucket hash) -------------------
+
+#define DEDUP_TTL_MS 3000
+
+typedef struct {
+    uint8_t  mac[6];
+    uint32_t last_ms;
+} dedup_entry_t;
+
+static dedup_entry_t s_dedup[256];
+
+static bool dedup_check_and_update(const uint8_t *mac) {
+    uint8_t idx = mac[5] ^ mac[4] ^ mac[3];
+    dedup_entry_t *e = &s_dedup[idx];
+    uint32_t now = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+    if (memcmp(e->mac, mac, 6) == 0 && (now - e->last_ms) < DEDUP_TTL_MS) {
+        return false; // skip — seen recently
+    }
+    memcpy(e->mac, mac, 6);
+    e->last_ms = now;
+    return true;
+}
+
+// ---- Advertisement data parser ------------------------------------------
+
+static void parse_adv(const uint8_t *data, uint8_t data_len,
+                      char *name, int name_sz,
+                      uint16_t *company_id, bool *has_company) {
+    int i = 0;
+    while (i < data_len) {
+        uint8_t el_len = data[i++];
+        if (el_len == 0 || i + el_len > data_len) break;
+
+        uint8_t el_type     = data[i];
+        const uint8_t *el_d = data + i + 1;
+        int el_dlen         = el_len - 1;
+
+        switch (el_type) {
+        case 0x08: // Shortened Local Name
+        case 0x09: // Complete Local Name
+            if (el_dlen > 0 && name[0] == '\0') {
+                int n = el_dlen < name_sz - 1 ? el_dlen : name_sz - 1;
+                memcpy(name, el_d, n);
+                name[n] = '\0';
+                // sanitize: keep printable ASCII only
+                for (int j = 0; j < n; j++) {
+                    if ((uint8_t)name[j] < 0x20 || (uint8_t)name[j] > 0x7E)
+                        name[j] = '?';
+                    // escape JSON special chars
+                    if (name[j] == '"' || name[j] == '\\')
+                        name[j] = '?';
+                }
+            }
+            break;
+        case 0xFF: // Manufacturer Specific Data
+            if (el_dlen >= 2 && !(*has_company)) {
+                *company_id = (uint16_t)(el_d[0] | (el_d[1] << 8));
+                *has_company = true;
+            }
+            break;
+        }
+        i += el_len;
+    }
+}
+
+// ---- GAP event handler --------------------------------------------------
+
+static void start_scan(void); // forward declaration
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg) {
+    if (event->type != BLE_GAP_EVENT_DISC) {
+        if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+            start_scan();
+        }
+        return 0;
+    }
+
+    const struct ble_gap_disc_desc *disc = &event->disc;
+
+    // Skip raw data-only payloads with nothing useful (len 0)
+    if (disc->length_data == 0 && disc->event_type == BLE_HCI_ADV_TYPE_ADV_SCAN_IND) {
+        return 0;
+    }
+
+    const uint8_t *v = disc->addr.val; // stored LSB first
+    if (!dedup_check_and_update(v)) return 0;
+
+    char addr[18];
+    snprintf(addr, sizeof(addr), "%02X:%02X:%02X:%02X:%02X:%02X",
+             v[5], v[4], v[3], v[2], v[1], v[0]);
+
+    char     name[33] = "";
+    uint16_t company_id = 0;
+    bool     has_company = false;
+    parse_adv(disc->data, disc->length_data, name, sizeof(name),
+              &company_id, &has_company);
+
+    char json[128];
+    if (has_company) {
+        snprintf(json, sizeof(json),
+                 "{\"addr\":\"%s\",\"name\":\"%s\",\"rssi\":%d,\"company\":%u}\n",
+                 addr, name, (int)disc->rssi, (unsigned)company_id);
+    } else {
+        snprintf(json, sizeof(json),
+                 "{\"addr\":\"%s\",\"name\":\"%s\",\"rssi\":%d}\n",
+                 addr, name, (int)disc->rssi);
+    }
+    printf("%s", json);          // USB serial (debug)
+    uart_comm_send(json);        // UART1 -> WROOM slave
+
+    s_count++;
+    return 0;
+}
+
+// ---- NimBLE host task + sync --------------------------------------------
+
+static volatile bool s_synced = false;
+
+static void ble_host_task(void *param) {
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+static void start_scan(void) {
+    struct ble_gap_disc_params p = {
+        .passive           = 1,
+        .filter_duplicates = 0,
+        .itvl              = 16,  // 10ms interval (units of 0.625ms)
+        .window            = 16,  // 10ms window — 100% duty cycle
+        .filter_policy     = 0,
+        .limited           = 0,
+    };
+    int rc = ble_gap_disc(BLE_OWN_ADDR_RANDOM, BLE_HS_FOREVER, &p, gap_event_cb, NULL);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGE(TAG, "ble_gap_disc failed: %d — retrying in 2s", rc);
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        start_scan();
+    } else {
+        s_synced = true;
+        ESP_LOGI(TAG, "passive scan started");
+    }
+}
+
+static void on_sync(void) {
+    // Generate a random static address for this session
+    uint8_t rnd[6];
+    int rc = ble_hs_id_gen_rnd(0, (ble_addr_t *)rnd);
+    if (rc == 0) {
+        ble_hs_id_set_rnd(rnd);
+    }
+    start_scan();
+}
+
+static void on_reset(int reason) {
+    s_synced = false;
+    ESP_LOGW(TAG, "BLE reset: %d", reason);
+}
+
+void ble_scan_init(void) {
+    nimble_port_init();
+    ble_hs_cfg.sync_cb  = on_sync;
+    ble_hs_cfg.reset_cb = on_reset;
+    nimble_port_freertos_init(ble_host_task);
+    ESP_LOGI(TAG, "BLE stack started");
+}
+
+uint32_t ble_scan_get_count(void) {
+    return s_count;
+}
