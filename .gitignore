@@ -1,1 +1,2 @@
 .pio/
+esp32c3v2/src/wifi_credentials.h
